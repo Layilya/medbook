@@ -1,0 +1,50 @@
+# Алерты по золотым сигналам SRE + специфичные для бизнес-процесса записи
+groups:
+  - name: medbook-golden-signals
+    rules:
+      - alert: ServiceInstanceDown
+        expr: up{job="medbook-services"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Реплика {{ $labels.instance }} не отвечает"
+
+      - alert: HighErrorRate            # Errors
+        expr: |
+          sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+            / sum by (service) (rate(http_requests_total[5m])) > 0.01
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: доля 5xx > 1% (SLO 99.9% под угрозой)"
+
+      - alert: HighLatencyP95           # Latency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, service) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: p95 задержки > 500 мс"
+
+      - alert: HighSaturation           # Saturation
+        expr: max by (service) (http_requests_in_progress) > 50
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.service }}: слишком много одновременных запросов"
+
+  - name: medbook-business
+    rules:
+      - alert: OutboxBacklog
+        expr: max(outbox_pending_events) > 50
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "События не публикуются в RabbitMQ (брокер недоступен?)"
+
+      - alert: MessagesDeadLettered
+        expr: increase(notification_messages_total{result="dead_lettered"}[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Есть сообщения в DLQ notification.appointments.dlq"

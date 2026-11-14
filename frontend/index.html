@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MedBook — запись к врачу</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">+</span>
+      <div>
+        <div class="brand-name">MedBook</div>
+        <div class="brand-sub">Онлайн-запись к врачу</div>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs">
+      <button data-view="doctors" class="active">Врачи</button>
+      <button data-view="mine">Мои записи</button>
+      <button data-view="notifications">Уведомления</button>
+      <button data-view="admin" id="tab-admin" hidden>Администратор</button>
+    </nav>
+    <div class="account" id="account"></div>
+  </header>
+
+  <main>
+    <!-- Вход / регистрация -->
+    <section class="view" id="view-auth" hidden>
+      <div class="auth-box">
+        <div class="auth-switch">
+          <button id="auth-tab-login" class="active">Вход</button>
+          <button id="auth-tab-register">Регистрация</button>
+        </div>
+        <form id="form-login" class="form">
+          <label>Email <input name="email" type="email" required autocomplete="username"></label>
+          <label>Пароль <input name="password" type="password" required autocomplete="current-password"></label>
+          <button class="primary" type="submit">Войти</button>
+          <p class="hint">Администратор по умолчанию: admin@medbook.local / Admin12345</p>
+        </form>
+        <form id="form-register" class="form" hidden>
+          <label>ФИО <input name="full_name" required minlength="2"></label>
+          <label>Email <input name="email" type="email" required autocomplete="username"></label>
+          <label>Пароль (от 8 символов) <input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+          <label>Телефон (необязательно) <input name="phone" placeholder="+7 900 000-00-00"></label>
+          <button class="primary" type="submit">Зарегистрироваться</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Каталог врачей и запись -->
+    <section class="view" id="view-doctors">
+      <div class="view-head">
+        <h1>Врачи</h1>
+        <div class="chips" id="specialties"></div>
+      </div>
+      <div class="grid" id="doctors"></div>
+
+      <div class="panel" id="booking" hidden>
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">Запись на приём</div>
+            <h2 id="booking-doctor"></h2>
+            <div class="muted" id="booking-clinic"></div>
+          </div>
+          <button class="ghost" id="booking-close">Закрыть</button>
+        </div>
+        <label class="inline">Дата <input type="date" id="booking-date"></label>
+        <div class="slots" id="slots"></div>
+        <div class="confirm" id="confirm" hidden>
+          <div>Выбрано время: <b id="confirm-time"></b></div>
+          <label>Комментарий для врача <input id="confirm-comment" maxlength="500" placeholder="Например: плановый осмотр"></label>
+          <button class="primary" id="confirm-btn">Подтвердить запись</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Мои записи -->
+    <section class="view" id="view-mine" hidden>
+      <div class="view-head"><h1>Мои записи</h1><button class="ghost" id="mine-refresh">Обновить</button></div>
+      <div class="list" id="mine"></div>
+    </section>
+
+    <!-- Уведомления -->
+    <section class="view" id="view-notifications" hidden>
+      <div class="view-head"><h1>Уведомления</h1><button class="ghost" id="notif-refresh">Обновить</button></div>
+      <p class="muted">Приходят асинхронно: сервис записи → RabbitMQ → сервис уведомлений (эмуляция email).</p>
+      <div class="list" id="notifications"></div>
+    </section>
+
+    <!-- Администратор -->
+    <section class="view" id="view-admin" hidden>
+      <div class="view-head"><h1>Администратор</h1></div>
+      <div class="two-col">
+        <form class="panel form" id="form-slots">
+          <div class="eyebrow">Расписание</div>
+          <h2>Создать слоты</h2>
+          <label>Врач <select name="doctor_id" id="admin-doctor"></select></label>
+          <label>Дата <input name="date" type="date" required id="admin-date"></label>
+          <div class="row">
+            <label>С <input name="start_time" type="time" value="09:00" required></label>
+            <label>До <input name="end_time" type="time" value="12:00" required></label>
+            <label>Минут <input name="duration_min" type="number" value="30" min="5" max="240" required></label>
+          </div>
+          <button class="primary" type="submit">Создать слоты</button>
+        </form>
+        <form class="panel form" id="form-doctor">
+          <div class="eyebrow">Каталог</div>
+          <h2>Добавить врача</h2>
+          <label>ФИО <input name="full_name" required minlength="3"></label>
+          <label>Специальность <select name="specialty_id" id="admin-specialty"></select></label>
+          <label>Клиника <select name="clinic_id" id="admin-clinic"></select></label>
+          <label>Стаж, лет <input name="experience_years" type="number" value="5" min="0" max="70"></label>
+          <button class="primary" type="submit">Добавить</button>
+        </form>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="eyebrow">Удаление</div><h2>Свободные слоты врача на дату</h2></div>
+          <button class="ghost" id="admin-load-slots">Показать</button>
+        </div>
+        <div class="list" id="admin-slots"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div>
+      <b>Последний запрос:</b> <span id="last-request">—</span>
+    </div>
+    <button class="ghost small" id="hello-btn">GET /hello</button>
+  </footer>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

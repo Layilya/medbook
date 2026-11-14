@@ -1,0 +1,319 @@
+# MedBook — микросервисная система записи к врачу
+# Запуск:          docker compose up -d --build
+# С мониторингом:  docker compose --profile monitoring up -d --build
+name: medbook
+
+# ---------------------------------------------------------------------------
+# Сетевые зоны (границы доверия). internal: true — нет выхода наружу и нельзя
+# опубликовать порт. Контейнеры видят друг друга ТОЛЬКО в общих сетях —
+# это и есть наш firewall «по умолчанию запрещено, разрешено явно».
+# ---------------------------------------------------------------------------
+networks:
+  edge_net:            # Public: единственный вход снаружи — gateway
+  app_net:             # Internal: gateway <-> сервисы, сервис <-> сервис
+    internal: true
+  db_net:              # Data: PostgreSQL (primary, replica, backup)
+    internal: true
+  cache_net:           # Data: Redis
+    internal: true
+  mq_net:              # Data: RabbitMQ
+    internal: true
+  ops_net:             # Admin: веб-интерфейсы RabbitMQ / Prometheus / Grafana (только 127.0.0.1)
+
+volumes:
+  pg_primary:
+  pg_replica:
+  rabbitmq1_data:
+  rabbitmq2_data:
+  rabbitmq3_data:
+  grafana_data:
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+x-rabbitmq-node: &rabbitmq-node
+  image: rabbitmq:3.13-management-alpine
+  restart: unless-stopped
+  entrypoint: ["/bin/sh", "/medbook-entrypoint.sh"]
+  environment:
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    RABBITMQ_COOKIE: ${RABBITMQ_COOKIE:-medbookClusterCookie2026}   # общий секрет узлов кластера
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+    interval: 10s
+    timeout: 10s
+    retries: 30
+    start_period: 120s
+  networks: [mq_net, ops_net]
+
+x-app-healthcheck: &app-healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+  interval: 10s
+  timeout: 3s
+  retries: 3
+  start_period: 30s
+
+services:
+  # ============================ DATA ZONE ===================================
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=5
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - log_min_duration_statement=500
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD}
+      APPOINTMENT_DB_PASSWORD: ${APPOINTMENT_DB_PASSWORD}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD}
+    volumes:
+      - pg_primary:/var/lib/postgresql/data
+      - ./infra/postgres/primary/init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [db_net]
+
+  postgres-replica:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    user: postgres
+    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
+    environment:
+      PRIMARY_HOST: postgres
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
+    volumes:
+      - pg_replica:/var/lib/postgresql/data
+      - ./infra/postgres/replica/entrypoint.sh:/replica-entrypoint.sh:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+    networks: [db_net]
+
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/scripts/backup.sh"]
+    environment:
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}      # нужен только restore.sh
+      BACKUP_HOST: postgres-replica
+      BACKUP_FALLBACK_HOST: postgres
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+    volumes:
+      - ./infra/backup:/scripts:ro
+      - ./backups:/backups
+    depends_on:
+      postgres-replica: {condition: service_healthy}
+    networks: [db_net]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 128mb --maxmemory-policy allkeys-lru --save '' --appendonly no"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [cache_net]
+
+  # RabbitMQ — кластер из 3 узлов. Очереди quorum реплицируются на все узлы (Raft):
+  # при падении узла-лидера оставшиеся выбирают нового, клиенты переподключаются.
+  # Узлы стартуют одновременно и находят друг друга по списку из cluster.conf.
+  rabbitmq1:
+    <<: *rabbitmq-node
+    hostname: rabbitmq1          # имя узла rabbit@rabbitmq1 должно быть постоянным
+    volumes:
+      - rabbitmq1_data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
+    ports:
+      - "127.0.0.1:15672:15672"   # Management UI — только с локальной машины
+
+  rabbitmq2:
+    <<: *rabbitmq-node
+    hostname: rabbitmq2
+    volumes:
+      - rabbitmq2_data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
+    ports:
+      - "127.0.0.1:15673:15672"
+
+  rabbitmq3:
+    <<: *rabbitmq-node
+    hostname: rabbitmq3
+    volumes:
+      - rabbitmq3_data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
+    ports:
+      - "127.0.0.1:15674:15672"
+
+  # ============================ INTERNAL ZONE ================================
+  auth-service:
+    <<: *hardening
+    build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: auth}}
+    environment:
+      DATABASE_URL: postgresql://auth_user:${AUTH_DB_PASSWORD}@postgres:5432,postgres-replica:5432/auth_db
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    healthcheck: *app-healthcheck
+    depends_on:
+      postgres: {condition: service_healthy}
+    deploy:
+      replicas: 1
+      resources: {limits: {cpus: "0.50", memory: 256M}}
+    networks: [app_net, db_net]
+
+  catalog-service:
+    <<: *hardening
+    build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: catalog}}
+    environment:
+      DATABASE_URL: postgresql://catalog_user:${CATALOG_DB_PASSWORD}@postgres:5432,postgres-replica:5432/catalog_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      CACHE_TTL_SECONDS: 60
+    healthcheck: *app-healthcheck
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    deploy:
+      replicas: 2                # дублирование: N+1
+      resources: {limits: {cpus: "0.50", memory: 256M}}
+    networks: [app_net, db_net, cache_net]
+
+  appointment-service:
+    <<: *hardening
+    build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: appointment}}
+    environment:
+      DATABASE_URL: postgresql://appointment_user:${APPOINTMENT_DB_PASSWORD}@postgres:5432,postgres-replica:5432/appointment_db
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+      RABBITMQ_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq1:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq2:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq3:5672/
+      CATALOG_URL: http://catalog-service:8000
+      TZ_NAME: ${TZ_NAME:-Europe/Moscow}
+    healthcheck: *app-healthcheck
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      rabbitmq1: {condition: service_healthy}
+      rabbitmq2: {condition: service_healthy}
+      rabbitmq3: {condition: service_healthy}
+    deploy:
+      replicas: 2
+      resources: {limits: {cpus: "0.50", memory: 256M}}
+    networks: [app_net, db_net, cache_net, mq_net]
+
+  notification-service:
+    <<: *hardening
+    build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: notification}}
+    environment:
+      DATABASE_URL: postgresql://notification_user:${NOTIFICATION_DB_PASSWORD}@postgres:5432,postgres-replica:5432/notification_db
+      RABBITMQ_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq1:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq2:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq3:5672/
+    healthcheck: *app-healthcheck
+    depends_on:
+      postgres: {condition: service_healthy}
+      rabbitmq1: {condition: service_healthy}
+      rabbitmq2: {condition: service_healthy}
+      rabbitmq3: {condition: service_healthy}
+    deploy:
+      replicas: 1
+      resources: {limits: {cpus: "0.50", memory: 256M}}
+    networks: [app_net, db_net, mq_net]
+
+  frontend:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp, /var/cache/nginx, /var/run]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro      # веб-интерфейс (статические файлы)
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks: [app_net]
+
+  # ============================ PUBLIC ZONE ==================================
+  gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp, /var/cache/nginx, /var/run]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./gateway/snippets:/etc/nginx/snippets:ro
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      auth-service: {condition: service_healthy}
+      catalog-service: {condition: service_healthy}
+      appointment-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+      frontend: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks: [edge_net, app_net]
+
+  # ============================ MONITORING (profile) =========================
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+    ports:
+      - "127.0.0.1:19090:9090"
+    networks: [app_net, ops_net]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on: [prometheus]
+    networks: [ops_net]
