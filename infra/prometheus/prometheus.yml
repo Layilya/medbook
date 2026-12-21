@@ -14,3 +14,89 @@ scrape_configs:
         type: A
         port: 8000
         refresh_interval: 15s
+  - job_name: prometheus
+    static_configs: [{targets: ["localhost:9090"]}]
+  - job_name: node
+    static_configs: [{targets: ["node-exporter:9100"]}]
+  - job_name: postgres
+    static_configs: [{targets: ["postgres-exporter:9187", "postgres-replica-exporter:9187"]}]
+  - job_name: redis
+    static_configs: [{targets: ["redis-exporter:9121"]}]
+  - job_name: rabbitmq
+    static_configs: [{targets: ["rabbitmq1:15692", "rabbitmq2:15692", "rabbitmq3:15692"]}]
+  - job_name: nginx
+    static_configs: [{targets: ["nginx-exporter:9113", "frontend-exporter:9113", "waf-exporter:9113"]}]
+  - job_name: haproxy
+    static_configs: [{targets: ["haproxy:8404"]}]
+  - job_name: alertmanager
+    static_configs: [{targets: ["alertmanager:9093"]}]
+  - job_name: endpoint-checks
+    metrics_path: /probe
+    params: {module: [http]}
+    static_configs:
+      - targets: ["http://gateway:8080/healthz", "http://rate-guard:8080/health", "http://alert-receiver:8080/health", "http://grafana:3000/api/health"]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+  - job_name: cadvisor
+    dns_sd_configs:
+      - names: [cadvisor]
+        type: A
+        port: 8080
+        refresh_interval: 30s
+
+  # Optional SIEM services: DNS targets appear when the security profile runs.
+  - job_name: elk-elasticsearch
+    metrics_path: /probe
+    params: {module: [http]}
+    dns_sd_configs:
+      - names: [elasticsearch]
+        type: A
+        port: 9200
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+        replacement: "http://${1}/_cluster/health"
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+  - job_name: elk-kibana
+    metrics_path: /probe
+    params: {module: [http]}
+    dns_sd_configs:
+      - names: [kibana]
+        type: A
+        port: 5601
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+        replacement: "http://${1}/api/status"
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+  - job_name: elk-logstash
+    metrics_path: /probe
+    params: {module: [http]}
+    dns_sd_configs:
+      - names: [logstash]
+        type: A
+        port: 9600
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+        replacement: "http://${1}/_node/stats"
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]

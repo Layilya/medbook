@@ -1,49 +1,35 @@
-.PHONY: rules break broker-failover env up up-mon down reset ps logs demo netcheck backup backups restore-check failover
-
-env:
-	@test -f .env || (cp .env.example .env && echo ".env создан из .env.example")
-
-up: env            ## Запустить всё
+.PHONY: setup up up-mon up-full down ps demo rules netcheck break backup failover broker-failover waf rbac tls load
+setup:
+	python3 scripts/setup.py
+up:
 	docker compose up -d --build
-
-up-mon: env        ## Запустить вместе с Prometheus + Grafana
+up-mon:
 	docker compose --profile monitoring up -d --build
-
-down:              ## Остановить
-	docker compose --profile monitoring down
-
-reset:             ## Остановить и удалить все данные (тома)
-	docker compose --profile monitoring down -v
-
+up-full:
+	docker compose --profile monitoring --profile security up -d --build
+down:
+	docker compose --profile monitoring --profile security --profile host-metrics down
 ps:
 	docker compose ps
-
-logs:
-	docker compose logs -f --tail=50 gateway appointment-service notification-service
-
-demo:              ## Сценарий демонстрации
+demo:
 	python3 scripts/demo.py
-
-netcheck:          ## Проверка сегментации сети
-	bash scripts/check_network.sh
-
-backup:            ## Сделать резервную копию прямо сейчас
-	docker compose exec backup sh /scripts/backup.sh --once
-
-backups:           ## Список резервных копий
-	docker compose exec backup sh /scripts/restore.sh || true
-
-restore-check:     ## Проверочное восстановление последней копии appointment_db
-	docker compose exec backup sh -c 'sh /scripts/restore.sh "$$(ls -1 /backups | grep -v "^\." | sort | tail -n1)" appointment_db --check'
-
-failover:          ## Отказ primary БД и переключение на реплику
-	bash scripts/failover.sh
-
-rules:             ## Все сетевые правила
-	bash scripts/show_rules.sh
-
-break:             ## Запрет нужного правила -> ошибки
-	bash scripts/break_rule.sh
-
-broker-failover:   ## Отказ узла-лидера RabbitMQ
-	bash scripts/broker_failover.sh
+rules:
+	python3 scripts/defense.py rules
+netcheck:
+	python3 scripts/defense.py network
+break:
+	python3 scripts/defense.py break-rule
+backup:
+	python3 scripts/defense.py backup
+failover:
+	python3 scripts/defense.py db-failover --confirm
+broker-failover:
+	python3 scripts/defense.py broker-failover
+waf:
+	python3 scripts/defense.py waf
+rbac:
+	python3 scripts/defense.py rbac
+tls:
+	python3 scripts/defense.py tls
+load:
+	docker compose --profile tools run --rm --no-deps loadtest

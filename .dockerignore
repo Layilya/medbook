@@ -4,3 +4,7 @@ backups
 docs
 scripts
 **/__pycache__
+certs/
+results/
+tests/
+metrics/

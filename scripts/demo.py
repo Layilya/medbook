@@ -3,7 +3,7 @@
 
     python scripts/demo.py                  # основной сценарий
     python scripts/demo.py --rate-limit     # + проверка rate limiting (после неё ~1 мин логин недоступен)
-    python scripts/demo.py --base http://localhost:8080
+    python scripts/demo.py --base https://localhost:8443
 """
 import argparse
 import concurrent.futures
@@ -15,10 +15,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import ssl
+from common import ROOT, env_file
 
-BASE = "http://localhost:8080"
-ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@medbook.local")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "Admin12345")
+BASE = "https://localhost:8443"
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", env_file().get("ADMIN_EMAIL", "admin@medbook.local"))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", env_file().get("ADMIN_PASSWORD", ""))
 
 GREEN, RED, CYAN, DIM, RESET = "\033[32m", "\033[31m", "\033[36m", "\033[2m", "\033[0m"
 if os.name == "nt" and not os.getenv("WT_SESSION"):
@@ -26,7 +28,7 @@ if os.name == "nt" and not os.getenv("WT_SESSION"):
 
 
 def call(method, path, body=None, token=None, headers=None):
-    data = json.dumps(body).encode() if body is not None else None
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method)
     req.add_header("Content-Type", "application/json")
     if token:
@@ -34,7 +36,7 @@ def call(method, path, body=None, token=None, headers=None):
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context(cafile=str(ROOT / "certs/public/ca.crt")) if BASE.startswith("https:") else None) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw) if raw else None), resp.headers
     except urllib.error.HTTPError as err:
@@ -112,6 +114,13 @@ def main():
     status, tok, _ = call("POST", "/auth/login", {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})
     check(status == 200, "вход администратора, получен JWT")
     admin = tok["access_token"]
+    # Create a distinct demonstration doctor so a repeat run is independent.
+    status, demo_doctor, _ = call("POST", "/catalog/doctors", {
+        "full_name": "Демонстрационный врач " + uuid.uuid4().hex[:8],
+        "specialty_id": doctor["specialty_id"], "clinic_id": doctor["clinic_id"], "experience_years": 5
+    }, token=admin)
+    assert status == 201, (status, demo_doctor)
+    doctor = demo_doctor
     day = (dt.date.today() + dt.timedelta(days=1)).isoformat()
     status, res, _ = call("POST", "/appointments/slots",
                           {"doctor_id": doctor["id"], "date": day, "start_time": "09:00",

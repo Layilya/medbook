@@ -53,13 +53,20 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-    client([Клиент]) -->|HTTPS/HTTP JSON :8080| gw
+    client([Клиент]) -->|HTTPS :8443| waf
 
     subgraph PUBLIC[Зона Public — edge_net]
-      gw[API Gateway<br/>nginx<br/>auth_request, rate limit, request id, LB]
+      waf[WAF nginx + ModSecurity CRS<br/>TLS, ACL, rate guard]
+    end
+    subgraph INGRESS[ingress_net]
+      gw[API Gateway nginx<br/>JWT, request id]
+      rg[Rate guard]
+      waf --> gw
+      waf --> rg
     end
 
     subgraph INTERNAL[Зона Internal — app_net]
+      lb[HAProxy<br/>active checks, RR]
       fe[frontend<br/>nginx + HTML/JS<br/>веб-интерфейс]
       auth[auth-service<br/>FastAPI<br/>регистрация, JWT]
       cat[catalog-service ×2<br/>FastAPI<br/>врачи, клиники]
@@ -77,8 +84,9 @@ flowchart TB
 
     gw -->|/ статика| fe
     gw -->|GET /auth/verify| auth
-    gw --> cat
-    gw --> app
+    gw --> lb
+    lb --> cat
+    lb --> app
     gw --> notif
     app -->|sync HTTP, timeout+retry| cat
     auth -->|SQL| pg
@@ -91,13 +99,25 @@ flowchart TB
     app -->|publish appointment.*| mq
     mq -->|consume| notif
     bk -->|pg_dump| pgr
+    subgraph OPS[Наблюдаемость]
+      prom[Prometheus] --> graf[Grafana]
+      prom --> alert[Alertmanager]
+      collect[Docker log collector] --> ls[Logstash]
+      ls --> es[Elasticsearch] --> kib[Kibana]
+      ls --> receiver[Webhook receiver]
+      alert --> receiver
+    end
+    cat -. metrics .-> prom
+    waf -. stdout .-> collect
+    gw -. stdout .-> collect
+    notif -. stdout .-> collect
 ```
 
 ## 5. Владение данными (database-per-service)
 
 | Сервис | БД | Источник истины для | Как получают другие |
 |---|---|---|---|
-| auth-service | `auth_db` | пользователи, роли, хэши паролей | JWT-claims (id, роль, email) через gateway |
+| auth-service | `auth_db` | пользователи, роли, хэши паролей | JWT (субъект), актуальная роль из БД через gateway |
 | catalog-service | `catalog_db` | врачи, специальности, клиники | `GET /catalog/*`, `GET /internal/doctors/{id}` |
 | appointment-service | `appointment_db` | слоты, записи, idempotency keys, outbox | API, события `appointment.*` |
 | notification-service | `notification_db` | отправленные уведомления | `GET /notifications/me` |

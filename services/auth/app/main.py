@@ -10,8 +10,9 @@ import logging
 import os
 import secrets
 import time
+from urllib.parse import quote
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Optional, Literal
 
 import asyncpg
 import jwt
@@ -20,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from medbook_common.db import create_pool, load_schema, ping, row_to_dict, run_migrations
 from medbook_common.logs import log_event, setup_logging
-from medbook_common.security import User, current_user
+from medbook_common.security import User, current_user, require_roles
 from medbook_common.web import setup_observability
 
 setup_logging()
@@ -158,12 +159,19 @@ async def verify(request: Request):
     except jwt.PyJWTError as exc:
         log_event(log, logging.INFO, "token rejected", reason=type(exc).__name__)
         raise HTTPException(401, "Токен недействителен или истёк")
+    try:
+        uid = int(claims["sub"])
+    except (ValueError, TypeError):
+        raise HTTPException(401, "Неверный субъект")
+    row = await app.state.pool.fetchrow("SELECT id, role, email FROM users WHERE id=$1", uid)
+    if row is None:
+        raise HTTPException(401, "Пользователь не найден")
     return Response(
         status_code=200,
         headers={
-            "X-User-Id": claims["sub"],
-            "X-User-Role": claims.get("role", "patient"),
-            "X-User-Email": claims.get("email", ""),
+            "X-User-Id": str(row["id"]),
+            "X-User-Role": row["role"],
+            "X-User-Email": quote(row["email"], safe=""),
         },
     )
 
@@ -175,4 +183,48 @@ async def me(user: User = Depends(current_user)):
     )
     if row is None:
         raise HTTPException(404, "Пользователь не найден")
+    return row_to_dict(row)
+
+class CreateUserIn(RegisterIn):
+    role: Literal["patient", "admin"] = "patient"
+
+class RoleIn(BaseModel):
+    role: Literal["patient", "admin"]
+
+@app.get("/auth/admin/users")
+async def admin_users(admin: User = Depends(require_roles("admin"))):
+    rows = await app.state.pool.fetch(
+        "SELECT id, email, full_name, role, created_at FROM users ORDER BY id DESC LIMIT 200"
+    )
+    return [row_to_dict(r) for r in rows]
+
+@app.post("/auth/admin/users", status_code=201)
+async def admin_create(body: CreateUserIn, admin: User = Depends(require_roles("admin"))):
+    hashed = await asyncio.to_thread(hash_password, body.password)
+    try:
+        row = await app.state.pool.fetchrow(
+            "INSERT INTO users(email,password_hash,full_name,phone,role) VALUES($1,$2,$3,$4,$5) "
+            "RETURNING id,email,full_name,role", body.email.lower(), hashed, body.full_name, body.phone, body.role
+        )
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(409, "Пользователь уже существует")
+    log_event(log, logging.INFO, "admin created user", actor_id=admin.id, target_id=row["id"])
+    return row_to_dict(row)
+
+@app.patch("/auth/admin/users/{user_id}/role")
+async def admin_role(user_id: int, body: RoleIn, admin: User = Depends(require_roles("admin"))):
+    if user_id == admin.id:
+        raise HTTPException(403, "Нельзя менять собственную роль")
+    async with app.state.pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(1002)")
+            # Recheck actor under lock, in case another administrator changed their role.
+            if await conn.fetchval("SELECT role FROM users WHERE id=$1", admin.id) != "admin":
+                raise HTTPException(403, "Недостаточно прав")
+            row = await conn.fetchrow(
+                "UPDATE users SET role=$1 WHERE id=$2 RETURNING id,email,full_name,role", body.role, user_id
+            )
+            if row is None:
+                raise HTTPException(404, "Пользователь не найден")
+    log_event(log, logging.WARNING, "role changed", actor_id=admin.id, target_id=user_id, role=body.role)
     return row_to_dict(row)

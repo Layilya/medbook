@@ -48,3 +48,42 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Есть сообщения в DLQ notification.appointments.dlq"
+
+  - name: medbook-infrastructure
+    rules:
+      - alert: InfrastructureTargetDown
+        expr: up{job!~"medbook-services|cadvisor"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.job }} / {{ $labels.instance }} недоступен"
+      - alert: EndpointProbeFailed
+        expr: probe_success == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "Проверка {{ $labels.instance }} завершилась ошибкой"
+      - alert: PostgresUnavailable
+        expr: pg_up == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "PostgreSQL {{ $labels.instance }} недоступен"
+      - alert: RedisUnavailable
+        expr: redis_up == 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis недоступен: работа без кэша"
+      - alert: AllCatalogReplicasDown
+        expr: sum(haproxy_server_status{proxy="catalog_pool",state="UP"}) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "Нет доступных серверов каталога"
+      - alert: BackupTooOld
+        expr: time() - medbook_backup_last_success_timestamp_seconds > 90000
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Последняя успешная копия старше 25 часов"

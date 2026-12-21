@@ -36,7 +36,7 @@
           <label>Email <input name="email" type="email" required autocomplete="username"></label>
           <label>Пароль <input name="password" type="password" required autocomplete="current-password"></label>
           <button class="primary" type="submit">Войти</button>
-          <p class="hint">Администратор по умолчанию: admin@medbook.local / Admin12345</p>
+          <p class="hint">Учётная запись администратора: см. локальный файл .env.</p>
         </form>
         <form id="form-register" class="form" hidden>
           <label>ФИО <input name="full_name" required minlength="2"></label>
@@ -113,6 +113,17 @@
           <label>Стаж, лет <input name="experience_years" type="number" value="5" min="0" max="70"></label>
           <button class="primary" type="submit">Добавить</button>
         </form>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>Пользователи и роли (RBAC)</h2><button class="ghost" id="users-refresh">Обновить</button></div>
+        <form class="form" id="form-user">
+          <label>ФИО <input name="full_name" required minlength="2"></label>
+          <label>Email <input name="email" type="email" required></label>
+          <label>Пароль <input name="password" type="password" required minlength="8"></label>
+          <label>Роль <select name="role"><option value="patient">Пациент</option><option value="admin">Администратор</option></select></label>
+          <button type="submit" class="primary">Создать пользователя</button>
+        </form>
+        <div class="list" id="admin-users"></div>
       </div>
       <div class="panel">
         <div class="panel-head">

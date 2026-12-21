@@ -1,5 +1,6 @@
 """Наблюдаемость HTTP: request_id, access-лог, метрики Prometheus (4 золотых сигнала), /health, /metrics."""
 import logging
+import socket
 import time
 import uuid
 from typing import Awaitable, Callable, Optional
@@ -67,6 +68,7 @@ def setup_observability(
                 )
             request_id_ctx.reset(token)
         response.headers["X-Request-ID"] = rid
+        response.headers["X-Instance-ID"] = socket.gethostname()
         return response
 
     @app.get("/hello")

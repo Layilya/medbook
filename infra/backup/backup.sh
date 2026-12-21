@@ -23,10 +23,16 @@ run_backup() {
     log "host $host unavailable, using $FALLBACK_HOST"
     host="$FALLBACK_HOST"
   fi
-  rm -rf /backups/*.partial            # остатки прерванных бэкапов
+  # Lock across manual and scheduled backup processes. Never delete another process's partial.
+  if ! mkdir /backups/.backup-lock 2>/dev/null; then
+    log "backup already running (or stale lock)"
+    return 1
+  fi
+  trap 'rmdir /backups/.backup-lock 2>/dev/null || true' EXIT
+  while [ -e "/backups/$(date -u +%Y%m%dT%H%M%SZ)" ]; do sleep 1; done
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   dir="/backups/$ts.partial"
-  mkdir -p "$dir"
+  mkdir "$dir"
   for db in $DBS; do
     pg_dump -h "$host" -U backup_user -d "$db" -Fc -Z 6 -f "$dir/$db.dump"
     pg_restore --list "$dir/$db.dump" > /dev/null   # проверка, что копия читается
@@ -34,6 +40,8 @@ run_backup() {
   done
   echo "source=$host created_at=$ts dbs=\"$DBS\"" > "$dir/MANIFEST"
   mv "$dir" "/backups/$ts"             # копия готова только после всех проверок
+  printf "medbook_backup_last_success_timestamp_seconds %s\n" "$(date +%s)" > /metrics/.backup.prom.tmp
+  mv /metrics/.backup.prom.tmp /metrics/backup.prom
   log "backup $ts done from $host ($(du -sh "/backups/$ts" | cut -f1))"
 
   # Ротация: оставляем KEEP последних

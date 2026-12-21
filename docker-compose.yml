@@ -1,7 +1,7 @@
 # MedBook — микросервисная система записи к врачу
 # Запуск:          docker compose up -d --build
 # С мониторингом:  docker compose --profile monitoring up -d --build
-name: medbook
+name: medbook-final
 
 # ---------------------------------------------------------------------------
 # Сетевые зоны (границы доверия). internal: true — нет выхода наружу и нельзя
@@ -9,7 +9,14 @@ name: medbook
 # это и есть наш firewall «по умолчанию запрещено, разрешено явно».
 # ---------------------------------------------------------------------------
 networks:
-  edge_net:            # Public: единственный вход снаружи — gateway
+  edge_net:            # Public: only WAF
+    ipam:
+      config:
+        - subnet: 172.29.231.0/24
+  ingress_net:
+    internal: true
+  log_net:
+    internal: true
   app_net:             # Internal: gateway <-> сервисы, сервис <-> сервис
     internal: true
   db_net:              # Data: PostgreSQL (primary, replica, backup)
@@ -27,6 +34,10 @@ volumes:
   rabbitmq2_data:
   rabbitmq3_data:
   grafana_data:
+  prometheus_data:
+  elasticsearch_data:
+  collector_state:
+  notifications_state:
 
 x-hardening: &hardening
   restart: unless-stopped
@@ -44,7 +55,7 @@ x-rabbitmq-node: &rabbitmq-node
     RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
     RABBITMQ_COOKIE: ${RABBITMQ_COOKIE:-medbookClusterCookie2026}   # общий секрет узлов кластера
   healthcheck:
-    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+    test: ["CMD-SHELL", "rabbitmq-diagnostics --erlang-cookie \"$$RABBITMQ_COOKIE\" -q check_running"]
     interval: 10s
     timeout: 10s
     retries: 30
@@ -61,6 +72,7 @@ x-app-healthcheck: &app-healthcheck
 services:
   # ============================ DATA ZONE ===================================
   postgres:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: postgres:16-alpine
     restart: unless-stopped
     command:
@@ -77,6 +89,7 @@ services:
       - log_min_duration_statement=500
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD}
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD}
       BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD}
       AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
@@ -94,9 +107,10 @@ services:
     networks: [db_net]
 
   postgres-replica:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: postgres:16-alpine
     restart: unless-stopped
-    user: postgres
+    user: root
     entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
     environment:
       PRIMARY_HOST: postgres
@@ -115,6 +129,7 @@ services:
     networks: [db_net]
 
   backup:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: postgres:16-alpine
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/scripts/backup.sh"]
@@ -128,11 +143,17 @@ services:
     volumes:
       - ./infra/backup:/scripts:ro
       - ./backups:/backups
+      - ./metrics:/metrics
     depends_on:
       postgres-replica: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+      catalog-service: {condition: service_healthy}
+      appointment-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
     networks: [db_net]
 
   redis:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: redis:7.4-alpine
     restart: unless-stopped
     command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 128mb --maxmemory-policy allkeys-lru --save '' --appendonly no"]
@@ -149,40 +170,48 @@ services:
   # при падении узла-лидера оставшиеся выбирают нового, клиенты переподключаются.
   # Узлы стартуют одновременно и находят друг друга по списку из cluster.conf.
   rabbitmq1:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *rabbitmq-node
     hostname: rabbitmq1          # имя узла rabbit@rabbitmq1 должно быть постоянным
     volumes:
       - rabbitmq1_data:/var/lib/rabbitmq
       - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
     ports:
       - "127.0.0.1:15672:15672"   # Management UI — только с локальной машины
 
   rabbitmq2:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *rabbitmq-node
     hostname: rabbitmq2
     volumes:
       - rabbitmq2_data:/var/lib/rabbitmq
       - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
     ports:
       - "127.0.0.1:15673:15672"
 
   rabbitmq3:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *rabbitmq-node
     hostname: rabbitmq3
     volumes:
       - rabbitmq3_data:/var/lib/rabbitmq
       - ./infra/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - ./infra/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - ./infra/rabbitmq/entrypoint.sh:/medbook-entrypoint.sh:ro
     ports:
       - "127.0.0.1:15674:15672"
 
   # ============================ INTERNAL ZONE ================================
   auth-service:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *hardening
     build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: auth}}
     environment:
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET}
       DATABASE_URL: postgresql://auth_user:${AUTH_DB_PASSWORD}@postgres:5432,postgres-replica:5432/auth_db
       JWT_SECRET: ${JWT_SECRET}
       JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
@@ -197,9 +226,11 @@ services:
     networks: [app_net, db_net]
 
   catalog-service:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *hardening
     build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: catalog}}
     environment:
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET}
       DATABASE_URL: postgresql://catalog_user:${CATALOG_DB_PASSWORD}@postgres:5432,postgres-replica:5432/catalog_db
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       CACHE_TTL_SECONDS: 60
@@ -213,9 +244,11 @@ services:
     networks: [app_net, db_net, cache_net]
 
   appointment-service:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *hardening
     build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: appointment}}
     environment:
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET}
       DATABASE_URL: postgresql://appointment_user:${APPOINTMENT_DB_PASSWORD}@postgres:5432,postgres-replica:5432/appointment_db
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
       RABBITMQ_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq1:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq2:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq3:5672/
@@ -234,9 +267,11 @@ services:
     networks: [app_net, db_net, cache_net, mq_net]
 
   notification-service:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     <<: *hardening
     build: {context: ., dockerfile: services/Dockerfile, args: {SERVICE: notification}}
     environment:
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET}
       DATABASE_URL: postgresql://notification_user:${NOTIFICATION_DB_PASSWORD}@postgres:5432,postgres-replica:5432/notification_db
       RABBITMQ_URLS: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq1:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq2:5672/,amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq3:5672/
     healthcheck: *app-healthcheck
@@ -251,13 +286,15 @@ services:
     networks: [app_net, db_net, mq_net]
 
   frontend:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: nginx:1.27-alpine
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp, /var/cache/nginx, /var/run]
     security_opt: ["no-new-privileges:true"]
     volumes:
-      - ./frontend:/usr/share/nginx/html:ro      # веб-интерфейс (статические файлы)
+      - ./frontend:/usr/share/nginx/html:ro
+      - ./infra/frontend.conf:/etc/nginx/conf.d/default.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
       interval: 10s
@@ -267,17 +304,21 @@ services:
 
   # ============================ PUBLIC ZONE ==================================
   gateway:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: nginx:1.27-alpine
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp, /var/cache/nginx, /var/run]
     security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/sh", "/start.sh"]
+    environment:
+      GATEWAY_SHARED_SECRET: ${GATEWAY_SHARED_SECRET}
     volumes:
+      - ./gateway/start.sh:/start.sh:ro
       - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./gateway/snippets:/etc/nginx/snippets:ro
-    ports:
-      - "${GATEWAY_PORT:-8080}:8080"
     depends_on:
+      haproxy: {condition: service_started}
       auth-service: {condition: service_healthy}
       catalog-service: {condition: service_healthy}
       appointment-service: {condition: service_healthy}
@@ -288,20 +329,23 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
-    networks: [edge_net, app_net]
+    networks: [ingress_net, app_net]
 
   # ============================ MONITORING (profile) =========================
   prometheus:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: prom/prometheus:v2.55.1
     profiles: [monitoring]
     restart: unless-stopped
     volumes:
       - ./infra/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:19090:9090"
-    networks: [app_net, ops_net]
+    networks: [app_net, ops_net, ingress_net, log_net]
 
   grafana:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     image: grafana/grafana:11.3.0
     profiles: [monitoring]
     restart: unless-stopped
@@ -317,3 +361,279 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on: [prometheus]
     networks: [ops_net]
+
+  haproxy:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: haproxy:2.8-alpine
+    restart: unless-stopped
+    volumes:
+      - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      catalog-service: {condition: service_healthy}
+      appointment-service: {condition: service_healthy}
+    networks: [app_net]
+    security_opt: ["no-new-privileges:true"]
+
+  waf:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    build: {context: ., dockerfile: infra/waf/Dockerfile}
+    restart: unless-stopped
+    volumes:
+      - ./infra/waf:/config:ro
+      - ./infra/waf/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs/public:/certs:ro
+    ports:
+      - "127.0.0.1:8443:8443"
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      gateway: {condition: service_healthy}
+      rate-guard: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/nginx_status"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [edge_net, ingress_net]
+    security_opt: ["no-new-privileges:true"]
+
+  rate-guard:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    build: {context: ., dockerfile: infra/ops/Dockerfile}
+    command: ["python", "rate_guard.py"]
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      WAF_REQUESTS_PER_MINUTE: ${WAF_REQUESTS_PER_MINUTE:-1200}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    networks: [ingress_net]
+
+  tls:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [tools]
+    build: {context: ., dockerfile: infra/waf/Dockerfile}
+    entrypoint: ["/bin/sh", "/config/certs.sh"]
+    command: ["init"]
+    volumes:
+      - ./infra/waf:/config:ro
+      - ./certs:/certs
+    network_mode: none
+
+  loadtest:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [tools]
+    image: grafana/k6:0.54.0
+    command: ["run", "/scripts/load.js"]
+    environment:
+      VUS: ${VUS:-10}
+      DURATION: ${DURATION:-30s}
+    volumes:
+      - ./infra/loadtest:/scripts:ro
+    networks: [ingress_net]
+
+  acl-allowed:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [tools]
+    image: curlimages/curl:8.10.1
+    entrypoint: ["curl"]
+    volumes:
+      - ./certs/public/ca.crt:/ca.crt:ro
+    networks:
+      edge_net:
+        ipv4_address: 172.29.231.10
+
+  acl-denied:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [tools]
+    image: curlimages/curl:8.10.1
+    entrypoint: ["curl"]
+    volumes:
+      - ./certs/public/ca.crt:/ca.crt:ro
+    networks:
+      edge_net:
+        ipv4_address: 172.29.231.11
+
+  postgres-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://medbook_monitor:${MONITOR_DB_PASSWORD}@postgres:5432/postgres?sslmode=disable
+    networks: [db_net, ops_net]
+
+  postgres-replica-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://medbook_monitor:${MONITOR_DB_PASSWORD}@postgres-replica:5432/postgres?sslmode=disable
+    networks: [db_net, ops_net]
+
+  redis-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: oliver006/redis_exporter:v1.67.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    networks: [cache_net, ops_net]
+
+  nginx-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ["--nginx.scrape-uri=http://gateway:8081/nginx_status"]
+    networks: [app_net, ops_net]
+
+  frontend-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ["--nginx.scrape-uri=http://frontend:8081/nginx_status"]
+    networks: [app_net, ops_net]
+
+  waf-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ["--nginx.scrape-uri=http://waf:8081/nginx_status"]
+    networks: [ingress_net, ops_net]
+
+  node-exporter:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: prom/node-exporter:v1.8.2
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ["--path.procfs=/host/proc", "--path.sysfs=/host/sys", "--path.rootfs=/host", "--collector.textfile.directory=/metrics-textfiles"]
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro
+      - ./metrics:/metrics-textfiles:ro
+    networks: [ops_net]
+
+  cadvisor:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    profiles: [host-metrics]
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    networks: [ops_net]
+
+  alert-receiver:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [monitoring, security]
+    build: {context: ., dockerfile: infra/ops/Dockerfile}
+    command: ["python", "receiver.py"]
+    restart: unless-stopped
+    volumes:
+      - notifications_state:/state
+    ports:
+      - "127.0.0.1:18080:8080"
+    networks: [ops_net, log_net]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+
+  alertmanager:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: prom/alertmanager:v0.27.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    volumes:
+      - ./infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:19093:9093"
+    depends_on: [alert-receiver]
+    networks: [ops_net]
+
+  blackbox:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: prom/blackbox-exporter:v0.25.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    volumes:
+      - ./infra/blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    networks: [ops_net, ingress_net, log_net]
+
+  elasticsearch:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    profiles: [security]
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.security.enrollment.enabled: "false"
+      ES_JAVA_OPTS: "-Xms768m -Xmx768m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks: [log_net]
+
+  kibana:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: docker.elastic.co/kibana/kibana:8.15.3
+    profiles: [security]
+    restart: unless-stopped
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      XPACK_SECURITY_ENABLED: "false"
+      NODE_OPTIONS: "--max-old-space-size=768"
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:5601:5601"
+    networks: [log_net, ops_net]
+
+  logstash:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    image: docker.elastic.co/logstash/logstash:8.15.3
+    profiles: [security]
+    restart: unless-stopped
+    environment:
+      LS_JAVA_OPTS: "-Xms512m -Xmx512m"
+      XPACK_MONITORING_ENABLED: "false"
+    volumes:
+      - ./infra/elk/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+      alert-receiver: {condition: service_started}
+    networks: [log_net, ops_net]
+
+  log-collector:
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+    profiles: [security]
+    build: {context: ., dockerfile: infra/ops/Dockerfile}
+    # Docker API read-only by application; socket itself is privileged. Local lab only.
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "collector.py"]
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - collector_state:/collector-state
+    depends_on: [logstash]
+    networks: [log_net]

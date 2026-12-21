@@ -6,6 +6,9 @@
 
 Сервисы выполняют авторизацию: грубую (роль) и контекстную (например, «это ваша запись?»).
 """
+import os
+import hmac
+from urllib.parse import unquote
 from dataclasses import dataclass
 from typing import Optional
 
@@ -23,14 +26,18 @@ async def optional_user(
     x_user_id: Optional[str] = Header(default=None),
     x_user_role: Optional[str] = Header(default=None),
     x_user_email: Optional[str] = Header(default=None),
+    x_gateway_token: Optional[str] = Header(default=None),
 ) -> Optional[User]:
+    secret = os.environ.get("GATEWAY_SHARED_SECRET", "")
+    if not secret or not x_gateway_token or not hmac.compare_digest(x_gateway_token, secret):
+        return None
     if not x_user_id or not x_user_role or x_user_role == "anonymous":
         return None
     try:
         uid = int(x_user_id)
     except ValueError:
         return None
-    return User(id=uid, role=x_user_role, email=x_user_email or "")
+    return User(id=uid, role=x_user_role, email=unquote(x_user_email or ""))
 
 
 async def current_user(user: Optional[User] = Depends(optional_user)) -> User:

@@ -4,6 +4,12 @@
 # Promote (failover): docker compose exec -u postgres postgres-replica pg_ctl promote
 set -eu
 
+if [ "$(id -u)" = "0" ]; then
+  mkdir -p "$PGDATA"
+  chown postgres:postgres "$PGDATA"
+  chmod 700 "$PGDATA"
+  exec su-exec postgres /bin/sh "$0" "$@"
+fi
 PRIMARY_HOST="${PRIMARY_HOST:-postgres}"
 
 if [ ! -s "$PGDATA/PG_VERSION" ]; then

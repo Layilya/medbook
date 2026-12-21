@@ -5,6 +5,8 @@ set -eo pipefail
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<EOSQL
 -- Пользователь для потоковой репликации (hot standby)
+CREATE ROLE medbook_monitor WITH LOGIN PASSWORD '${MONITOR_DB_PASSWORD}';
+GRANT pg_monitor TO medbook_monitor;
 CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '${REPLICATION_PASSWORD}';
 
 -- Пользователь для резервного копирования: только чтение

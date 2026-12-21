@@ -293,6 +293,7 @@ async function loadAdmin() {
     fill($("#admin-specialty"), specs, (s) => s.name);
     fill($("#admin-clinic"), clinics, (c) => c.name);
     if (!$("#admin-date").value) $("#admin-date").value = tomorrow();
+    loadUsers();
   } catch (err) { toast(err.message, "err"); }
 }
 $("#form-slots").onsubmit = async (e) => {
@@ -343,6 +344,35 @@ async function deleteSlot(id) {
   } catch (err) { toast(err.message, "err"); }
 }
 $("#admin-load-slots").onclick = loadAdminSlots;
+
+async function loadUsers() {
+  const box = $("#admin-users");
+  try {
+    const users = await api("GET", "/auth/admin/users");
+    box.replaceChildren();
+    for (const u of users) {
+      const role = el("select", {}, el("option", {value:"patient"}, "Пациент"), el("option", {value:"admin"}, "Администратор"));
+      role.value = u.role;
+      role.disabled = Number(u.id) === state.user.id;
+      const save = el("button", {class:"ghost", onclick: async () => {
+        try {
+          await api("PATCH", "/auth/admin/users/" + u.id + "/role", {role:role.value});
+          toast("Роль сохранена", "ok"); loadUsers();
+        } catch (e) { toast(e.message, "err"); }
+      }}, "Сохранить");
+      save.disabled = role.disabled;
+      box.append(el("div",{class:"item"},el("div",{},el("b",{},u.full_name),el("div",{class:"meta"},u.email)),role,save));
+    }
+  } catch(e) { box.textContent = e.message; }
+}
+$("#users-refresh").onclick = loadUsers;
+$("#form-user").onsubmit = async e => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target));
+  try {
+    await api("POST","/auth/admin/users",data); e.target.reset(); toast("Пользователь создан","ok"); loadUsers();
+  } catch(e) { toast(e.message,"err"); }
+};
 
 // ---------- hello-world ----------
 $("#hello-btn").onclick = async () => {

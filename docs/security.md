@@ -1,118 +1,63 @@
-# Безопасная архитектура MedBook
+# Безопасная архитектура — итоговая конфигурация
 
-## 1. Границы доверия (сетевые зоны)
+## Границы доверия и сетевой экран
 
-| Зона | Docker-сеть | Кто внутри | Доступ снаружи |
-|---|---|---|---|
-| Public | `edge_net` | gateway | порт 8080 |
-| Internal | `app_net` (`internal: true`) | gateway, frontend, сервисы, prometheus | нет |
-| Data: БД | `db_net` (`internal: true`) | postgres, replica, backup, 4 сервиса | нет |
-| Data: кэш | `cache_net` (`internal: true`) | redis, catalog, appointment | нет |
-| Data: брокер | `mq_net` (`internal: true`) | rabbitmq1–3 (кластер), appointment, notification | нет |
-| Admin | `ops_net` | веб-интерфейсы RabbitMQ, Prometheus, Grafana | только `127.0.0.1` |
+Docker bridge-сети обеспечивают межсегментную изоляцию и явное членство. Фактическая политика: между контейнерами одной общей сети трафик разрешён (не per-port firewall), между изолированными сетями запрещён по умолчанию. Таблица ниже описывает разрешённые членства, а не обещает фильтрацию каждого порта внутри общего сегмента. Контейнеры без общего сегмента не соединяются напрямую.
 
-Контейнеры видят друг друга **только при наличии общей сети** — это работает как firewall с политикой
-«по умолчанию запрещено». Сети с `internal: true` не имеют выхода в интернет: скомпрометированный сервис
-не может выгрузить данные наружу или скачать вредоносный код.
-
-```mermaid
-flowchart LR
-  inet((Интернет)) -->|TCP 8080| gw
-  subgraph edge_net
-    gw[gateway]
-  end
-  subgraph app_net
-    gw2[gateway] --- auth & cat[catalog] & app[appointment] & notif[notification]
-  end
-  subgraph db_net
-    pg[(postgres)] --- pgr[(replica)] --- bk[backup]
-  end
-  subgraph cache_net
-    redis[(redis)]
-  end
-  subgraph mq_net
-    mq[[rabbitmq1–3]]
-  end
-  auth --> pg
-  cat --> pg
-  cat --> redis
-  app --> pg
-  app --> redis
-  app --> mq
-  notif --> pg
-  notif --> mq
-```
-
-## 2. Правила межсетевого экрана (матрица разрешённых потоков)
-
-Формат как на семинаре 4. Всё, что не перечислено, — запрещено.
-
-| Источник | Направление | Протокол | Назначение | Порт | Зачем |
-|---|---|---|---|---|---|
-| internet | IN | TCP | gateway | 8080 | публичный API |
-| gateway | OUT | TCP | auth-service | 8000 | проверка JWT, /auth/* |
-| gateway | OUT | TCP | catalog-service | 8000 | /catalog/* |
-| gateway | OUT | TCP | appointment-service | 8000 | /appointments* |
-| gateway | OUT | TCP | notification-service | 8000 | /notifications/* |
-| appointment-service | OUT | TCP | catalog-service | 8000 | данные врача при создании расписания |
-| auth/catalog/appointment/notification | OUT | TCP | postgres, postgres-replica | 5432 | своя БД |
-| catalog, appointment | OUT | TCP | redis | 6379 | кэш |
-| appointment, notification | OUT | TCP | rabbitmq1, rabbitmq2, rabbitmq3 | 5672 | события |
-| rabbitmq1–3 | OUT/IN | TCP | друг друга | 4369, 25672 | кластер (Erlang distribution) |
-| gateway | OUT | TCP | frontend | 80 | веб-интерфейс |
-| postgres-replica | OUT | TCP | postgres | 5432 | репликация |
-| backup | OUT | TCP | postgres-replica, postgres | 5432 | pg_dump |
-| prometheus | OUT | TCP | сервисы | 8000 | /metrics |
-| localhost | IN | TCP | rabbitmq1–3 / prometheus / grafana | 15672–15674 / 19090 / 3000 | администрирование |
-
-**Как показать:** все правила — `bash scripts/show_rules.sh`; разрешённое проходит, запрещённое нет —
-`bash scripts/check_network.sh`; запрет нужного правила приводит к ошибкам — `bash scripts/break_rule.sh`.
-
-**Явные запреты, проверяемые скриптом `scripts/check_network.sh`:**
-
-| Источник | Назначение | Почему запрещено |
+| Сеть | Членство (основные компоненты) | Доступ |
 |---|---|---|
-| auth-service | redis, rabbitmq | сервису аутентификации не нужны кэш и брокер — меньше поверхность атаки |
-| catalog-service | rabbitmq | не публикует события |
-| notification-service | redis | не использует кэш |
-| gateway | postgres | публичная зона не должна видеть данные |
-| любой контейнер из зоны без общей сети | IP-адрес redis/rabbitmq | запрет по сети, а не только по DNS-имени |
+| edge_net | WAF, временные ACL-клиенты | 127.0.0.1:8443 HTTPS, :8080 redirect |
+| ingress_net (internal) | WAF, rate-guard, gateway, WAF exporter, Prometheus, blackbox; временный k6 | WAF → gateway:8080, → rate-guard:8080; метрики |
+| app_net (internal) | gateway, frontend, 4 FastAPI-сервиса (6 экземпляров), HAProxy, Prometheus, NGINX exporters | HTTP, auth_request, HAProxy 8081/8082, metrics |
+| db_net (internal) | 4 сервиса, postgres, replica, backup, postgres-exporters | SQL 5432, репликация |
+| cache_net (internal) | Redis, catalog, appointment, redis-exporter | Redis 6379 |
+| mq_net (internal) | RabbitMQ ×3, appointment, notification | AMQP 5672, кластер 4369/25672 |
+| ops_net | RabbitMQ management, Prometheus, Grafana, exporters, Alertmanager, blackbox, webhook, Kibana, Logstash | локальные интерфейсы/сбор метрик |
+| log_net (internal) | Collector, Logstash, Elasticsearch, Kibana, webhook, Prometheus, blackbox | ingest 8080, ES 9200, Kibana 5601, webhook |
 
-## 3. Меры защиты в проекте
+Основные сценарии: `defense.py rules` выводит все участники сетей, IP и опубликованные порты; `network` проверяет разрешённые и запрещённые соединения, включая прямой IP; `break-rule` временно отключает обе реплики appointment от db_net, проверяет 5xx и восстанавливает. При демонстрации отключения сети кэш обходится новой датой. Нельзя считать Docker bridge заменой полноценного L3/L4 firewall для production.
 
-**Аутентификация и авторизация**
-* JWT (HS256, срок жизни 60 мин, `iss`, обязательные `exp`/`sub`), алгоритм зафиксирован при проверке
-  (защита от `alg=none` и подмены алгоритма).
-* Проверка токена — на gateway (`auth_request`). Gateway **затирает** клиентские `X-User-*`
-  заголовки — подделать пользователя нельзя (проверяется в `demo.py`, шаг 6).
-* Авторизация в сервисах: роли (`admin` / `patient`) + контекстная проверка владельца.
-  Чужая запись → `404`, а не `403`: не раскрываем факт существования (защита от IDOR).
-* Пароли: PBKDF2-HMAC-SHA256, 210 000 итераций, уникальная соль; сравнение за постоянное время;
-  для несуществующего email тоже считается хэш (нельзя перебором узнать зарегистрированные адреса).
+## RBAC и защита пользовательского контекста
 
-**Защита от злоупотреблений**
-* Rate limiting: 20 запросов/с на IP для API, 30 в минуту на `/auth/login|register` (перебор паролей),
-  не более 50 соединений с IP.
-* Лимит тела запроса 64 КБ, таймауты чтения заголовков/тела; валидация входных данных (Pydantic).
-* Параметризованные SQL-запросы (asyncpg `$1`) — защита от SQL-инъекций.
+| Действия | Аноним | Patient | Admin |
+|---|---|---|---|
+| Каталог, слоты | Да | Да | Да |
+| Записаться | Нет | Да | Нет (отдельная обязанность) |
+| Посмотреть/отменить чужую запись | Нет | Нет | Да |
+| Создать врача и расписание, удалить свободный слот | Нет | Нет | Да |
+| Создать учётную запись с назначенной ролью, изменить роль другого пользователя | Нет | Нет | Да, с IP ACL |
 
-**Принцип наименьших привилегий**
-* Database-per-service: отдельный пользователь PostgreSQL на сервис, `CONNECT` к чужим БД отозван;
-  backup — только чтение (`pg_read_all_data`); отдельный пользователь для репликации.
-* Контейнеры сервисов: non-root (uid 10001), `read_only` файловая система, `cap_drop: ALL`,
-  `no-new-privileges`, лимиты CPU/памяти (защита соседей от исчерпания ресурсов).
-* Redis с паролем, RabbitMQ не с гостевой учёткой; админ-интерфейсы только на `127.0.0.1`.
-* Внутренние эндпоинты (`/internal/*`, `/metrics`, `/docs`) не публикуются через gateway.
+Публичная регистрация всегда создаёт patient. JWT HS256 с ограниченным сроком действия. На каждом авторизованном запросе auth-service проверяет подпись и получает актуальную роль из БД; отзыв прав не ждёт истечения JWT. Gateway перезаписывает X-User-* и добавляет случайный X-Gateway-Token; микросервисы проверяют его constant-time. При смене роли запрещена смена собственной роли; действия смены логируются. Данные записей проверяются по владельцу (IDOR), SQL параметризован. Общий секрет между сервисами — упрощение учебного стенда, компрометация контейнера с секретом позволяет его использовать. Для production — mTLS, короткоживущие идентичности сервисов и отдельные секреты.
 
-**Секреты** — в `.env` (не коммитится), в репозитории только `.env.example`.
+## ACL
 
-**Аудит** — JSON-логи с `request_id` и `user_id` на gateway и в сервисах; неуспешные входы логируются.
+`infra/waf/acl.conf` применяется к /auth/admin/users и /acl-check. Разрешены IP локального хоста/VM и фиксированный учебный IP 172.29.231.10. Клиент 172.29.231.11 получает 403. X-Forwarded-For не участвует в принятии WAF ACL; WAF перезаписывает пользовательское значение. Реальный IP Windows может быть представлен адресом Docker Desktop VM — настрой узкий allow-list после наблюдения WAF logs. ACL дополняет RBAC, не заменяет его.
 
-## 4. План до итоговой защиты (темы 7–10)
+## HTTPS, выпуск, замена и отзыв
 
-* TLS на gateway (HTTPS), HSTS; mTLS между сервисами.
-* WAF (ModSecurity / OWASP CRS) перед gateway, Anti-DDoS.
-* Refresh-токены и отзыв токенов (denylist в Redis), блокировка после N неудачных входов.
-* Хранилище секретов (Vault / Docker secrets) вместо `.env`; шифрование резервных копий.
-* Отдельные учётные записи RabbitMQ на сервис с правами только на свои exchange/queue.
-* Централизованный сбор логов и аудит действий администратора.
+WAF принимает приложение только по TLS 1.2/1.3. 8080 отвечает 308 и не проксирует приложение. Внешний HTTPS завершается на WAF, внутри изолированных сетей HTTP/AMQP/SQL без TLS. В продакшене также шифруются внутренние соединения и защищаются management endpoints.
+
+- `py -3 scripts/setup.py` выпускает собственный учебный CA (10 лет) и server cert (90 дней) с SAN localhost/127.0.0.1. CA private key остаётся в certs/private, не монтируется в WAF. Корневой сертификат и сертификат+ключ сервера в certs/public — ключ сервера приватный, название каталога означает только доступ к WAF.
+- `py -3 scripts/defense.py tls` проверяет сертификат, CRL, TLS цепочку и HTTPS.
+- `py -3 scripts/defense.py rotate-tls` вносит старый сертификат в CA CRL, выпускает новый с тем же SAN, обновляет файлы, reload NGINX и проверяет новый сертификат.
+- Проверка CRL выполняется OpenSSL с флагом -crl_check. У браузеров нет настроенного CRL distribution point; автоматический отзыв в браузере не гарантируется. Если скомпрометирован корневой CA, удалить его из trust store, выпустить новую CA и серверный cert. Не переносить CA key/leaf key преподавателю.
+- В производстве — корпоративный или публичный CA, защищённое хранение ключей, автоматическое продление, OCSP/CRL distribution и mTLS.
+
+## WAF
+
+NGINX с ModSecurity из Debian bookworm, OWASP CRS. Включён блокирующий режим SecRuleEngine On. CRS охватывает SQL injection (семейство 942), XSS (941), ограничения протокола и другие виды HTTP-атак. JSON разбирается request body processor. Audit log в stdout, без секций заголовков и тел запросов; диагностические сообщения по правилам могут содержать совпавшие значения, поэтому только искусственные данные.
+
+Rate guard принимает подзапрос NGINX, использует реальный IP TCP peer, проверяет атомарную структуру deque с блокировкой: не допускает >10 принятых запросов в любом 60-секундном окне (для scoped rules и в global strict). Ограничены /auth/login и /waf-check 10/мин, обычный глобальный лимит 1200/мин. `defense.py waf` устанавливает глобальный лимит 10/мин, проверяет 10×200, 1×429, восстанавливает normal. Подзапрос скрыт (internal); IP задаёт NGINX. При сбое guard запрос получает ошибку, а не пропускается без проверки. Состояние guard хранится в памяти одного экземпляра, сбрасывается при рестарте; кластерный WAF потребовал бы общего атомарного состояния (Redis), защиты от распределённого DDoS и отдельной пограничной инфраструктуры.
+
+## Централизованный мониторинг ИБ
+
+Docker json-file logs с ротацией (10 МБ ×3 на контейнер). Сборщик через GET Docker API собирает stdout/stderr всех долгоживущих контейнеров Compose по label проекта, добавляет timestamp/container/user-safe fields, сохраняет курсор на volume и отправляет JSON в Logstash. Logstash индексирует medbook-logs-*, классифицирует medbook-alerts-* и посылает webhook. Неудачный login — warning, 403 WAF/ACL — warning, rate limit — warning, HTTP 5xx — critical. Alertmanager независимо отправляет технические алерты.
+
+Ограничения: at-least-once при сбое отправки, Elasticsearch document_id дедуплицирует события, webhook может повториться. Ротация Docker logs ограничивает ретроспективный сбор, долгие отказы коллектора могут привести к потере журналов. Docker socket фактически привилегирован даже :ro. Elasticsearch/Kibana security отключена для localhost-only лаборатории. Нужны внешняя аутентификация, отдельная log ingestion сеть, TLS, политика хранения и аудит доступа для реальной среды.
+
+## Основные риски стенда
+
+- единый хост, WAF, gateway, Redis, auth-service и monitoring stack — single points of failure;
+- асинхронная репликация PostgreSQL допускает потерю последних транзакций (RPO зависит от lag);
+- никаких реальных медицинских или персональных данных, никаких публичных портов;
+- профили и версии образов зафиксированы для воспроизводимости учебного примера; перед production необходимы patch/scanning, проверка конфигурации и тесты.

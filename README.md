@@ -1,165 +1,201 @@
-# MedBook — запись к врачу (микросервисы)
+# MedBook — итоговый учебный стенд
 
-Учебный сквозной проект курса «Безопасность высоконагруженных систем» (VK × ВШЭ).
-Промежуточное решение для коллоквиума: **запускаемое микросервисное приложение с несколькими
-сервисами, БД, брокером и кэшем**, плюс сегментация сети, отказоустойчивость и резервное копирование.
+Сервис записи к врачу. 
+## 1. Установить на Windows 10/11
 
-Пациент выбирает врача → смотрит свободные слоты → записывается → получает уведомление → может отменить запись.
-Администратор ведёт каталог врачей и создаёт расписание.
+1. Установи [Docker Desktop](https://www.docker.com/products/docker-desktop/) — WSL 2 backend, Linux containers. Если установщик попросит перезагрузку, перезагрузись.
+2. Установи [Python 3](https://www.python.org/downloads/windows/) (3.11+); выбери установку Python Launcher, по возможности Add Python to PATH.
+3. Открой Docker Desktop и дождись «Engine running». В PowerShell проверь:
 
-## Что внутри
+```powershell
+docker version
+docker compose version
+py -3 --version
+```
 
-| Компонент | Технология | Роль |
+Если отсутствует WSL 2: открой PowerShell от администратора, выполни `wsl --install`, перезагрузись и при необходимости `wsl --update`. Не запускай команды на чужом сервере.
+
+Для полного стенда рекомендуются 16 ГБ оперативной памяти компьютера (около 8–10 ГБ доступны WSL/Docker), 4+ ядра, ~20 ГБ свободного места для образов и тестовых данных. На 8 ГБ ОЗУ лучше сначала запустить базовый и технический профили, затем ELK. Первый запуск зависит от сети и может занять несколько минут или дольше.
+
+## 2. Распаковать и подготовить
+
+Распакуй архив в отдельную папку, например `C:\medbook-final`. В папке проекта должен находиться `docker-compose.yml`. В PowerShell:
+
+```powershell
+cd C:\medbook-final
+py -3 scripts/setup.py
+```
+
+Если архив распаковался в дополнительную вложенную папку, перейди именно в неё.
+Скрипт создаёт локальный `.env` со случайными паролями, собирает WAF и выпускает локальный CA и серверный HTTPS-сертификат (без установки OpenSSL в Windows). Повторный запуск сохраняет существующие пароли и сертификаты.
+
+**Не копируй поверх старого проекта.** У итогового стенда отдельное имя Compose project: `medbook-final`; он создаёт собственные тома и новые демонстрационные данные, не переиспользует БД промежуточного проекта. Если старый стенд запущен, зайди в старую папку и выполни `docker compose --profile monitoring down` (без -v), чтобы освободить порты и сохранить старые данные. Не удаляй старые тома. Запускай итоговый проект из отдельной папки.
+
+## 3. Запустить весь стенд
+
+Рекомендуемый поэтапный старт:
+
+```powershell
+docker compose up -d --build --wait
+docker compose ps
+docker compose --profile monitoring up -d --build --wait
+docker compose --profile monitoring --profile security up -d --build
+docker compose ps
+```
+
+Либо сразу всё одной командой:
+
+```powershell
+docker compose --profile monitoring --profile security up -d --build
+```
+
+Профили:
+- без профиля — приложение, WAF, HAProxy, БД, Redis, RabbitMQ, бэкап;
+- monitoring — Prometheus, Grafana, exporters, Alertmanager, webhook;
+- security — Elasticsearch, Logstash, Kibana, сборщик логов, webhook;
+- host-metrics — необязательный cAdvisor (требует повышенных прав; может не работать на Docker Desktop; для экзамена основные Linux-метрики уже у node-exporter);
+- tools — одноразовые TLS / k6 / ACL команды, НЕ включать при обычном старте.
+
+Подожди готовности всех основных сервисов (healthy, где задан healthcheck; Up у остальных). ELK особенно долго стартует. При сбое см. раздел 9.
+
+## 4. Открыть сайт и войти
+
+Приложение: **https://localhost:8443**. HTTP на http://localhost:8080 только перенаправляет на HTTPS.
+Для браузера рекомендуется доверить локальному CA именно на своём учебном ПК (не копировать CA private key, не ставить CA на чужие машины). В PowerShell:
+
+```powershell
+certutil -user -addstore Root certs\public\ca.crt
+```
+
+После добавления перезапусти браузер и открой https://localhost:8443. Скрипты Python проверяют CA из файла напрямую и не требуют изменения Windows trust store. По окончании курса CA можно удалить из «Доверенных корневых центров сертификации» пользователя через `certmgr.msc` (MedBook Local Training CA); не удаляй другие CA.
+
+Админ — `ADMIN_EMAIL` (по умолчанию admin@medbook.local), пароль — значение `ADMIN_PASSWORD` из файла `.env`. Посмотри локально:
+
+```powershell
+Get-Content .env | Select-String '^ADMIN_(EMAIL|PASSWORD)='
+```
+
+Не публикуй этот вывод и не вставляй его в презентацию. Обычный пациент регистрируется через UI. Первые врачи создаются автоматически. Войди администратором, создай слоты на завтра; затем выйди и зарегистрируй пациента, выбери врача, запишись, открой уведомления и отмени запись. В админке есть создание пользователей и изменение ролей.
+
+## 5. Интерфейсы
+
+| Сервис | Адрес | Вход |
 |---|---|---|
-| **frontend** | nginx + HTML/JS | Веб-интерфейс: врачи, запись, мои записи, уведомления, админка (http://localhost:8080) |
-| **gateway** | nginx | Единая точка входа: аутентификация (JWT через `auth_request`), rate limiting, лимиты, request id, балансировка по репликам |
-| **auth-service** | FastAPI | Регистрация, вход, выпуск/проверка JWT. БД `auth_db` |
-| **catalog-service** ×2 | FastAPI | Специальности, клиники, врачи. Read-heavy, кэш Redis (cache-aside). БД `catalog_db` |
-| **appointment-service** ×2 | FastAPI | Расписание и записи. ACID-транзакция записи, идемпотентность, Transactional Outbox → RabbitMQ. БД `appointment_db` |
-| **notification-service** | FastAPI | Консьюмер RabbitMQ, уведомления (эмуляция email), дедупликация, DLQ. БД `notification_db` |
-| **postgres** + **postgres-replica** | PostgreSQL 16 | Primary + hot standby (потоковая репликация), database-per-service |
-| **redis** | Redis 7 | Кэш каталога и свободных слотов |
-| **rabbitmq1–3** | RabbitMQ 3.13, кластер | 3 узла, quorum-очереди (лидер + реплики), topic exchange `medbook.events`, DLQ |
-| **backup** | pg_dump | Ежедневные резервные копии с проверкой и ротацией |
-| prometheus, grafana | (profile `monitoring`) | Метрики, 4 золотых сигнала, алерты |
+| MedBook | https://localhost:8443 | роли admin / patient |
+| Grafana | http://localhost:3000 | admin / GRAFANA_PASSWORD из .env |
+| Prometheus | http://localhost:19090/targets | local |
+| Alertmanager | http://localhost:19093 | local |
+| Kibana | http://localhost:5601 | local |
+| Webhook уведомления | http://localhost:18080/alerts | local JSON |
+| RabbitMQ management | http://localhost:15672, :15673, :15674 | RABBITMQ_USER / RABBITMQ_PASSWORD |
 
-```mermaid
-flowchart LR
-    client([Браузер]) -->|HTTP :8080| gw[API Gateway<br/>nginx]
-    subgraph internal[Internal zone]
-      fe[frontend]
-      auth[auth-service]
-      cat[catalog-service ×2]
-      app[appointment-service ×2]
-      notif[notification-service]
-    end
-    gw -->|/| fe
-    gw -->|auth_request| auth
-    gw --> cat & app & notif
-    app -->|GET /internal/doctors| cat
-    subgraph data[Data zone]
-      pg[(PostgreSQL primary)] -. репликация .-> pgr[(replica)]
-      redis[(Redis)]
-      mq[[RabbitMQ ×3<br/>кластер]]
-    end
-    auth & cat & app & notif --> pg
-    cat & app --> redis
-    app -->|outbox → события| mq -->|appointment.*| notif
-    bk[backup] --> pgr
+Все опубликованные порты ограничены 127.0.0.1. Базы и приложения не публикуют свои внутренние порты. Технические интерфейсы ELK / monitoring не являются production-сервисами с полной аутентификацией и TLS; только локальный стенд с синтетическими данными.
+
+## 6. Проверить конфигурацию и бизнес-логику
+
+```powershell
+docker compose --profile monitoring --profile security config --quiet
+docker compose exec -T waf nginx -t
+docker compose exec -T gateway nginx -t
+docker compose exec -T haproxy haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
+docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+py -3 -m unittest discover -s tests -v
+py -3 scripts/demo.py
 ```
 
-Подробно: [docs/architecture.md](docs/architecture.md) · [docs/security.md](docs/security.md) ·
-[docs/reliability.md](docs/reliability.md) · [docs/colloquium.md](docs/colloquium.md)
+Последняя команда показывает полный сценарий: каталог + cache HIT, создание расписания, регистрация, права, транзакция, идемпотентность, гонка за слот, IDOR, асинхронное уведомление, отмена и DELETE. Создаёт синтетические записи и отдельного тестового врача при каждом запуске. Если сработал лимит входа, подожди 60 секунд.
 
-## Соответствие требованиям промежуточной защиты
+## 7. Проверки этапов 4–10
 
-| Этап и сценарий | Где реализовано и как показать |
-|---|---|
-| Зачёт: развёрнутое **веб-приложение**, преподаватель сам видит функции | http://localhost:8080 — сервис `frontend` |
-| Зачёт: процедура сборки и деплоя | `docker compose up -d --build`, `docker compose ps` |
-| 2.1 Микросервис hello-world | `GET /hello` → `{"message": "Hello, world!"}` (кнопка внизу веб-страницы) |
-| 2.2 Отдельные сервисы front, back, отдельные действия | `frontend`, `auth`, `catalog`, `appointment`, `notification` |
-| 2.3–2.4 docker-compose, БД, кэш, брокер | `docker-compose.yml` |
-| 3.1 INSERT, SELECT, UPDATE, **DELETE** | запись/слоты (INSERT), каталог (SELECT), отмена (UPDATE), удаление слота админом (DELETE) |
-| 3.2 SQL-файл схемы БД | `db/*.sql` — сервисы применяют их при старте |
-| 3.3–3.4 Кэш и брокер | Redis (cache-aside), RabbitMQ (outbox → публикация, notification → потребление) |
-| 4.1 Сегменты сетей | 6 сетей-зон, `docs/security.md` |
-| 4.2–4.3 Система контроля связи и **все** правила | Docker-сети (`internal`), `bash scripts/show_rules.sh` |
-| 4.4 Разрешённое проходит, запрещённое — нет | `bash scripts/check_network.sh` |
-| 4.5 Запрет нужного правила → ошибки | `bash scripts/break_rule.sh` |
-| 5.1 Отказ master СУБД (kill) → standby | `bash scripts/failover.sh` |
-| 5.2 Отказ узла-лидера брокера → другой узел | `bash scripts/broker_failover.sh` |
-| 5.3 Бэкап и восстановление, MTBF/MTTR/SLO | `infra/backup/`, `docs/reliability.md` |
+Порядок защиты и ожидаемые результаты подробно в [docs/defense.md](docs/defense.md). Все команды предназначены для PowerShell.
 
-Дополнительно (по семинарам):
-
-| Требование | Где реализовано |
-|---|---|
-| Коллоквиум: несколько сервисов, БД, брокер, кэш, запускается | `docker-compose.yml` — 4 сервиса + gateway, PostgreSQL, RabbitMQ, Redis |
-| ДЗ 1–2: предметная область, C4 (C1/C2), монолит vs микросервисы | `docs/architecture.md` |
-| ДЗ 3: сервис ↔ БД, кэш, брокер (запись → БД → инвалидация кэша → событие; чтение cache-aside; consumer) | `appointment-service`, `catalog-service`, `notification-service` |
-| ДЗ 3 (семинар): API Gateway, ACID, идемпотентность, saga/компенсация, eventual consistency, наблюдаемость | `gateway/`, `POST /appointments`, отмена, outbox, request id + метрики |
-| ДЗ 4: сегментация сети, firewall (явное разрешение / явный запрет) | 6 docker-сетей, `internal: true`; `scripts/check_network.sh`; матрица в `docs/security.md` |
-| ДЗ 5: SLA/SLO/SLI, MTBF, MTTR, отказоустойчивость, бэкапы БД | `docs/reliability.md`, реплики сервисов, replica БД + failover, `infra/backup/` |
-
-## Быстрый старт
-
-Нужен Docker Desktop (или Docker Engine + Compose v2) и Python 3 для демо-скрипта.
-
-```bash
-cp .env.example .env             # при желании поменяйте пароли
-docker compose up -d --build     # первый запуск ~2–4 минуты
-docker compose ps                # все сервисы должны быть healthy
-python scripts/demo.py           # сценарий демонстрации (17 шагов с проверками)
+```powershell
+py -3 scripts/defense.py rules
+py -3 scripts/defense.py network
+py -3 scripts/defense.py break-rule
+py -3 scripts/defense.py balance
+docker compose --profile tools run --rm --no-deps loadtest
+py -3 scripts/defense.py replica-failure
+py -3 scripts/defense.py rbac
+py -3 scripts/defense.py acl
+py -3 scripts/defense.py tls
+py -3 scripts/defense.py waf
+py -3 scripts/defense.py monitoring
+py -3 scripts/defense.py backup
+py -3 scripts/defense.py security
+py -3 scripts/defense.py kibana
+py -3 scripts/defense.py broker-failover
 ```
 
-Веб-интерфейс: **http://localhost:8080**. Администратор: `admin@medbook.local` / `Admin12345`
-(создаёт расписание и врачей), пациент — регистрируется на странице.
+**PostgreSQL failover запускай последним**: изменяет топологию БД. Старый primary останавливается и ограждается, standby повышается до primary; скрипт измеряет реальный RTO по успешной записи.
 
-С мониторингом: `docker compose --profile monitoring up -d --build`, затем
-Grafana — http://localhost:3000 (admin / `GRAFANA_PASSWORD`), дашборд «MedBook — золотые сигналы»;
-Prometheus — http://localhost:19090; RabbitMQ UI — http://localhost:15672 (узлы 2 и 3: :15673, :15674).
+```powershell
+py -3 scripts/defense.py db-failover --confirm
+```
 
-Если есть `make`: `make up`, `make demo`, `make netcheck`, `make backup`, `make failover`, `make reset`.
+После этого нельзя просто запускать старый primary — split-brain. Для учебного стенда с нуля см. раздел 10. Не запускай этот сценарий на данных, которые нельзя потерять.
 
-Остановить: `docker compose down` · удалить вместе с данными: `docker compose down -v`.
+## 8. Что реализовано
 
-## API (через gateway, http://localhost:8080)
-
-| Метод и путь | Доступ | Описание |
+| Этап | Реализация | Проверка |
 |---|---|---|
-| `POST /auth/register` | все | Регистрация пациента |
-| `POST /auth/login` | все | Вход, выдаёт JWT (rate limit 30/мин) |
-| `GET /auth/me` | авторизованный | Профиль |
-| `GET /catalog/specialties`, `/catalog/clinics` | все | Справочники (кэш) |
-| `GET /catalog/doctors?specialty_id=&clinic_id=` | все | Врачи (кэш, заголовок `X-Cache`) |
-| `GET /catalog/doctors/{id}` | все | Врач |
-| `POST /catalog/doctors`, `PATCH /catalog/doctors/{id}` | admin | Изменение каталога + инвалидация кэша |
-| `POST /appointments/slots` | admin | Создать расписание врача на дату |
-| `GET /appointments/slots?doctor_id=&date=` | все | Свободные слоты (кэш 30 с) |
-| `POST /appointments` + `Idempotency-Key` | patient | Записаться |
-| `GET /appointments/me`, `GET /appointments/{id}` | владелец / admin | Мои записи |
-| `POST /appointments/{id}/cancel` | владелец / admin | Отмена (компенсация) |
-| `GET /notifications/me` | авторизованный | Мои уведомления |
-| `DELETE /appointments/slots/{id}` | admin | Удалить свободный слот |
-| `GET /hello` | все | Микросервис-заглушка hello-world |
+| 1 | Предметная область, C4, инварианты | docs/architecture.md |
+| 2 | 4 FastAPI-сервиса + frontend, /hello, Compose | docker compose ps, demo.py |
+| 3 | SQL, Redis, RabbitMQ, outbox, CRUD | demo.py |
+| 4 | 8 Docker-сетей, правила изоляции, запрет легитимного потока | rules/network/break-rule |
+| 5 | PostgreSQL standby, RabbitMQ quorum, backup+restore, SLO/RTO/MTTR | backup/broker-failover/db-failover |
+| 6 | HAProxy, 2+2 реплики, active health checks, k6 | balance/loadtest/replica-failure |
+| 7 | RBAC с актуальной ролью из DB, IP ACL, TLS CA и ротация/CRL | rbac/acl/tls/rotate-tls |
+| 8 | ModSecurity + OWASP CRS SQLi/XSS, точный rate guard | waf |
+| 9 | Prometheus, Grafana, exporters, Alertmanager | monitoring, Grafana MedBook |
+| 10 | Docker stdout/stderr → collector → Logstash → Elasticsearch → Kibana, предупреждения и критические события → webhook | security/kibana |
 
-Пример вручную:
+Сведения о безопасности, ограничениях, архитектуре и правилах — [docs/security.md](docs/security.md), [docs/architecture.md](docs/architecture.md), [docs/reliability.md](docs/reliability.md).
 
-```bash
-TOKEN=$(curl -s -X POST localhost:8080/auth/login -H 'Content-Type: application/json' \
-  -d '{"email":"admin@medbook.local","password":"Admin12345"}' | python -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
-curl -s -i localhost:8080/catalog/doctors | grep -i -E 'x-cache|x-request-id'
+### Важные особенности демонстрации
+
+- 10 запросов в скользящую минуту на IP всегда действует для `/auth/login` и `/waf-check`. Для нормальной работы сайта общий лимит 1200/мин. `defense.py waf` включает строгий глобальный лимит 10/мин для **всех** входящих запросов на время проверки и восстанавливает нормальный режим даже при ошибке. Перед проверкой закрой вкладки MedBook; 10 запросов ожидаются 200, 11-й — 429. Не утверждай, что глобальный 10/мин постоянно активен в обычном режиме.
+- k6 работает из внутренней сети на Gateway → HAProxy → каталог (не через строгий внешний WAF). Это сознательно раздельные тесты пропускной способности backend и пограничной защиты. Порог p95 500 мс и errors 1% — цели, а не готовые измерения.
+- SIEM: предупреждение на неудачный вход/ACL/WAF/rate limit; критический алерт при HTTP 5xx. Правило порога по логинам в этой версии не агрегирует попытки — предупреждение возникает на каждую ошибку входа. Уведомления реально доставляются на локальный webhook; технические алерты отдельно направляет Alertmanager.
+- Сборщик читает журналы Docker через Unix socket. Это привилегированный доступ к Docker API даже при bind mount :ro; не размещать на production/публичном хосте. Сборщик выполняет GET только и не имеет внешних портов, но это не полноценная граница безопасности.
+- Для свежего стенда ELK security выключена ради локальной демонстрации, Kibana доступна только с localhost, Elasticsearch не опубликован. Не использовать реальные медицинские данные. Redis cache, WAF и gateway не высокодоступны, БД и брокер дублированы на одном физическом ПК, отказ целого ПК не покрывается.
+
+## 9. Если что-то не запускается
+
+```powershell
+docker compose ps -a
+docker compose logs --tail 100 waf gateway haproxy
+docker compose logs --tail 100 postgres postgres-replica
+docker compose logs --tail 100 rabbitmq1 rabbitmq2 rabbitmq3
+docker compose logs --tail 100 elasticsearch kibana logstash log-collector
 ```
 
-## Структура
+- Если команда `docker` не видит daemon — запусти Docker Desktop, убедись, что Linux containers, проверь `docker context ls`.
+- Если ошибка `vm.max_map_count` у Elasticsearch: при запущенном WSL2/Docker Desktop проверь `wsl -d docker-desktop -u root sysctl vm.max_map_count`. При значении меньше 262144 выполни `wsl -d docker-desktop -u root sysctl -w vm.max_map_count=262144`, затем повторный `docker compose --profile monitoring --profile security up -d`. В некоторых версиях Docker Desktop параметр задаётся в .wslconfig; не переустанавливай систему.
+- Если Docker сообщает нехватку RAM, выдели больше WSL/Docker либо запускай профили последовательно; ELK использует ~2–3+ ГБ. Не запускай cAdvisor без необходимости.
+- Если порт занят — останови конфликтующий локальный сервис (не старые БД без бэкапа). Основной порт 8443, HTTP redirect 8080, Grafana 3000.
+- Если IP ACL блокирует админку на Windows, посмотри `docker compose logs --tail 30 waf`, найди адрес `remote_addr` отклонённого запроса; добавь **только конкретный адрес** в `infra/waf/acl.conf`, перед `deny all;`, затем `docker compose exec -T waf nginx -t` и `docker compose exec -T waf nginx -s reload`. Не ставь allow all. Тестовые адреса .10/.11 оставь разными.
+- Если подсеть 172.29.231.0/24 конфликтует с VPN или уже занята, отключи VPN либо согласованно поменяй subnet, статические IP ACL-клиентов и allow-list, затем пересоздай сети.
+- Если WAF блокирует обычный ввод, посмотри ID CRS в `docker compose logs waf`; не отключай весь WAF. Настраивай узкие исключения только для проверенного ложного срабатывания.
+- Если Kibana не готова, дождись Elasticsearch и Logstash, посмотри `docker compose logs --tail 100 log-collector`. После появления событий выполни `py -3 scripts/defense.py kibana`.
+- Если Docker на Windows не даёт читать `/var/run/docker.sock` или host mounts node-exporter, проверь режим Linux containers/WSL2. В зависимости от настроек Docker Desktop может потребоваться запуск проекта из WSL-дистрибутива. Node exporter измеряет Linux-VM Docker, не нативный Windows-хост.
+- Если failover или break-rule оборваны, верни только отключённую сетевую связь (а не старый primary после promote). Посмотри docker logs и docker inspect. Не удаляй данные для простого исправления ошибки.
 
-```
-docker-compose.yml        # вся система, сети-зоны, healthchecks, реплики
-.env.example              # секреты-шаблон (.env не коммитим)
-frontend/                 # веб-интерфейс (frontend-микросервис)
-gateway/                  # nginx: API Gateway
-db/                       # SQL-файлы схем БД
-services/Dockerfile       # общий образ (non-root)
-services/<name>/app/      # код сервисов
-libs/medbook_common/      # логи JSON + request id, метрики, БД, кэш, брокер, авторизация
-infra/postgres/           # init (БД и роли), реплика
-infra/backup/             # backup.sh / restore.sh
-infra/rabbitmq/           # конфигурация кластера RabbitMQ
-infra/prometheus, grafana # мониторинг
-scripts/                  # demo.py, show_rules.sh, check_network.sh, break_rule.sh, failover.sh, broker_failover.sh
-docs/                     # архитектура, безопасность, надёжность, план защиты
+## 10. Остановка, сохранение, очистка
+
+Обычная остановка сохраняет тома:
+
+```powershell
+docker compose --profile monitoring --profile security --profile host-metrics down
 ```
 
-## Полезные команды для демонстрации
+Для продолжения `docker compose --profile monitoring --profile security up -d --build`.
 
-```bash
-docker compose logs -f appointment-service notification-service   # JSON-логи с request_id
-bash scripts/show_rules.sh                                        # все сетевые правила
-bash scripts/check_network.sh                                     # allow / deny между зонами
-bash scripts/break_rule.sh                                        # запрет нужного правила -> ошибки
-bash scripts/broker_failover.sh                                   # отказ узла-лидера RabbitMQ
-docker compose stop redis; curl -i localhost:8080/catalog/doctors  # деградация: работаем без кэша
-MSYS_NO_PATHCONV=1 docker compose exec backup sh /scripts/backup.sh --once   # бэкап сейчас (Git Bash)
-bash scripts/failover.sh                                           # kill primary БД и promote реплики
+**Только для чистого учебного стенда, после согласия на потерю данных:** команда ниже удаляет все Docker volumes проекта (PostgreSQL, RabbitMQ, Grafana, Elasticsearch и уведомления). Файлы ./backups и сертификаты на хосте сохраняются. После failover старый primary не стартовать до пересоздания.
+
+```powershell
+docker compose --profile monitoring --profile security --profile host-metrics down -v
+docker compose --profile monitoring --profile security up -d --build
 ```
+
+Исходники можно отправлять преподавателю; не включай .env, certs/private/, server.key, бэкапы с данными, скриншоты паролей. Для итоговой презентации нужны реальные скриншоты после твоего запуска; список в docs/defense.md.
